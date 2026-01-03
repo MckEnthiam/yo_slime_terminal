@@ -1,0 +1,252 @@
+import os
+import time
+import threading
+import subprocess
+import random
+import shutil
+import sys
+import signal
+import select
+import termios
+import tty
+from colorama import Fore, Style, init
+
+init(autoreset=True)
+
+BASE_PATH = os.path.dirname(os.path.abspath(__file__))
+CWD = BASE_PATH
+
+is_playing = False
+repeat_mode = False
+paused = False
+current_track = None
+ps_process = None
+history_cmds = []
+play_thread = None
+
+BARS = ["▁","▂","▃","▄","▅","▆","▇","█"]
+COLORS = [Fore.RED, Fore.YELLOW, Fore.GREEN, Fore.CYAN, Fore.BLUE, Fore.MAGENTA]
+
+IS_LINUX = sys.platform.startswith("linux")
+
+# ───────────────────────── UTILS ─────────────────────────
+
+def log(cmd):
+    history_cmds.append(cmd)
+
+def clear():
+    os.system("clear")
+    main()
+
+def print_success(msg): print(f"{Fore.GREEN}[+] {msg}")
+def print_error(msg): print(f"{Fore.RED}[-] {msg}")
+def print_info(msg): print(f"{Fore.CYAN}[i] {msg}")
+def print_warning(msg): print(f"{Fore.YELLOW}[~] {msg}")
+
+def pwd(): print(f"{Fore.CYAN}{CWD}")
+def where(): pwd()
+
+# ───────────────────────── FS ─────────────────────────
+
+def ls():
+    try:
+        items = os.listdir(CWD)
+    except PermissionError:
+        return print_error("permission denied")
+
+    if not items:
+        return print_warning("empty")
+
+    for i in sorted(items):
+        p = os.path.join(CWD, i)
+        if os.path.isdir(p):
+            print(f"{Fore.BLUE}[DIR] {i}")
+        elif i.lower().endswith(".mp3"):
+            print(f"{Fore.MAGENTA}[MP3] {i}")
+        else:
+            print(f"{Fore.WHITE}[FILE] {i}")
+
+def tree(path=CWD, depth=0, prefix=""):
+    if depth > 2: return
+    try:
+        items = os.listdir(path)
+    except:
+        return
+    for i, item in enumerate(items):
+        last = i == len(items)-1
+        conn = "└─" if last else "├─"
+        p = os.path.join(path, item)
+        print(f"{prefix}{conn} {item}")
+        if os.path.isdir(p):
+            tree(p, depth+1, prefix + ("   " if last else "│  "))
+
+def cd(p):
+    global CWD
+    np = os.path.abspath(os.path.join(CWD, p))
+    if os.path.isdir(np):
+        CWD = np
+        print_success(f"moved to {CWD}")
+    else:
+        print_error("not a dir")
+
+def back(): cd("..")
+
+# ───────────────────────── AUDIO ─────────────────────────
+
+def sound_animation():
+    while is_playing:
+        bars = " ".join(random.choice(BARS) for _ in range(8))
+        tag = "[PAUSED]" if paused else "[VIBING]"
+        print(f"\r{Fore.CYAN}{current_track} {Fore.YELLOW}{tag} {Fore.GREEN}{bars}", end="", flush=True)
+        time.sleep(0.12)
+    print()
+
+def play_once(path):
+    global ps_process
+    try:
+        ps_process = subprocess.Popen(
+            ["mpg123", "-q", path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        ps_process.wait()
+    except Exception as e:
+        print_error(e)
+
+def play(name, repeat=False):
+    global is_playing, repeat_mode, current_track, paused
+
+    if is_playing:
+        return print_warning("already playing")
+
+    path = os.path.join(CWD, name)
+    if not os.path.isfile(path):
+        return print_error("file not found")
+
+    is_playing = True
+    repeat_mode = repeat
+    paused = False
+    current_track = name
+
+    threading.Thread(target=sound_animation, daemon=True).start()
+    threading.Thread(target=key_listener, daemon=True).start()
+
+    def loop():
+        global is_playing
+        while is_playing:
+            play_once(path)
+            if not repeat_mode:
+                break
+        is_playing = False
+
+    threading.Thread(target=loop, daemon=True).start()
+
+def stop():
+    global is_playing, paused, ps_process
+    is_playing = False
+    paused = False
+    if ps_process:
+        ps_process.kill()
+        ps_process = None
+    print_info("stopped")
+
+def pause():
+    global paused
+    if not ps_process: return
+    paused = not paused
+    sig = signal.SIGSTOP if paused else signal.SIGCONT
+    ps_process.send_signal(sig)
+
+# ───────────────────────── KEYBOARD ─────────────────────────
+
+def key_listener():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    try:
+        while is_playing:
+            if select.select([sys.stdin], [], [], 0)[0]:
+                k = sys.stdin.read(1)
+                if k == " ":
+                    stop()
+                elif k == "p":
+                    pause()
+            time.sleep(0.05)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+# ───────────────────────── FILE OPS ─────────────────────────
+
+def openf(name):
+    path = os.path.join(CWD, name)
+    if not os.path.exists(path):
+        return print_error("not found")
+    subprocess.Popen(["xdg-open", path])
+
+def rm(name):
+    path = os.path.join(CWD, name)
+    if os.path.isdir(path): shutil.rmtree(path)
+    elif os.path.isfile(path): os.remove(path)
+    else: print_warning("already gone")
+
+def create(name):
+    open(os.path.join(CWD, name), "w").close()
+    print_success("created")
+
+# ───────────────────────── CORE ─────────────────────────
+
+def help_cmd():
+    print("""
+AUDIO
+ play <file>        play mp3
+ play <file> *repeat
+ p                 pause
+ space             stop
+
+FILES
+ ls / tree / pwd
+ create <file>
+ open <file>
+ rm <file>
+
+NAV
+ cd <dir> / back
+
+CORE
+ clear / history / exit
+""")
+
+def main():
+    print(f"{Fore.MAGENTA}SLIME OS — LINUX BUILD")
+    while True:
+        try:
+            cmd = input("> ").strip()
+            if not cmd: continue
+            log(cmd)
+
+            if cmd == "exit":
+                stop()
+                break
+            elif cmd == "help": help_cmd()
+            elif cmd == "clear": clear()
+            elif cmd == "ls": ls()
+            elif cmd == "tree": tree()
+            elif cmd.startswith("cd "): cd(cmd[3:])
+            elif cmd == "back": back()
+            elif cmd.startswith("play "):
+                name = cmd.replace("play","").replace("*repeat","").strip()
+                play(name, "*repeat" in cmd)
+            elif cmd == "stop": stop()
+            elif cmd == "pause": pause()
+            elif cmd.startswith("create "): create(cmd[7:])
+            elif cmd.startswith("open "): openf(cmd[5:])
+            elif cmd.startswith("rm "): rm(cmd[3:])
+            elif cmd == "history":
+                for h in history_cmds: print(h)
+            else:
+                print_error("unknown command")
+        except KeyboardInterrupt:
+            print_warning("use exit")
+
+if __name__ == "__main__":
+    main()
